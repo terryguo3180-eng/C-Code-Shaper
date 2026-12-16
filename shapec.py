@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import argparse
+from collections import deque
 from dataclasses import dataclass
-from itertools import chain, cycle
-import re
-from typing import Iterator
+from itertools import cycle
+from typing import Iterable, Iterator
 
 from PIL import Image
 from pycparser import c_lexer
@@ -11,447 +12,719 @@ from pycparser import c_lexer
 
 @dataclass
 class Token:
-    value: str
-    preproc: str | None = None
-    preproc_pos: int | None = None
+  value: str
+  preproc: str | None = None
+  leading_space: bool = False
+  starts_directive: bool = False
+  macro_name: bool = False
 
-    def space_needed_before(self, t2: Token):
+
+_punctuator_pairs = frozenset({
+  "/*", "//", "++", "--", "->", "<<", ">>", "<=", ">=", "==", "!=",
+  "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+})
+
+
+def _needs_space(previous: Token | None, token: Token) -> bool:
+  if previous is None:
+    return False
+  if previous.macro_name:
+    # only an attached "(" makes a function-like macro; anything else starts
+    # the replacement list and needs whitespace after the macro name
+    return not (token.value == "(" and not token.leading_space)
+
+  # keep two separate "#" tokens from becoming the token-pasting operator
+  if previous.value == "#" and token.value.startswith("#"):
+    return True
+
+  left = previous.value[-1]
+  right = token.value[0]
+  if (left.isalnum() or left == "_") and (right.isalnum() or right == "_"):
+    return True
+  if previous.value in {"L", "u", "U", "u8"} and right in "\"'":
+    return True
+  if left + right in _punctuator_pairs:
+    return True
+  if (left.isdigit() and right == ".") or (left == "." and right.isdigit()):
+    return True
+  return False
+
+
+def _splice_lines(source: str) -> str:
+  source = source.replace("\r\n", "\n").replace("\r", "\n")
+  return source.replace("\\\n", "")
+
+
+def _literal_end(source: str, start: int) -> int | None:
+  quote = source[start]
+  index = start + 1
+  while index < len(source):
+    char = source[index]
+    if char == "\\":
+      index += 2
+      continue
+    if char == quote:
+      return index
+    if char == "\n":
+      return None
+    index += 1
+  return None
+
+
+def _strip_comments(source: str) -> str:
+  result: list[str] = []
+  index = 0
+  length = len(source)
+
+  while index < length:
+    char = source[index]
+    next_char = source[index + 1] if index + 1 < length else ""
+
+    if char == "/" and next_char == "/":
+      # a line comment: keep its newline so directive line numbers stay intact
+      result.append("  ")
+      index += 2
+      while index < length and source[index] != "\n":
+        result.append(" ")
+        index += 1
+    elif char == "/" and next_char == "*":
+      result.append("  ")
+      index += 2
+      while index < length:
         if (
-            (self.value[-1].isalnum() or self.value[-1] == '_')
-            and (t2.value[0].isalnum() or t2.value[0] == '_')
+          source[index] == "*"
+          and index + 1 < length
+          and source[index + 1] == "/"
         ):
-            return True
-        if (
-            self.preproc == t2.preproc == 'define_const'
-            and self.preproc_pos == 2
-            and t2.value == '('
-        ):
-            return True
-        return False
+          result.append("  ")
+          index += 2
+          break
+        result.append("\n" if source[index] == "\n" else " ")
+        index += 1
+    elif char in "\"'":
+      end = _literal_end(source, index)
+      if end is None:
+        # a lone quote (eg in an #error message) is not a literal
+        result.append(char)
+        index += 1
+      else:
+        result.append(source[index:end + 1])
+        index = end + 1
+    else:
+      result.append(char)
+      index += 1
+
+  return "".join(result)
+
+
+def _sanitize_comment_fill(comment_fill: str) -> str:
+  comment_fill = _strip_comments(comment_fill)
+  comment_fill = comment_fill.replace("/*", "").replace("*/", "")
+  comment_fill = "".join(comment_fill.split())
+  return comment_fill or "_"
+
+
+def _leading_spaces(row: list[str]) -> int:
+  for index, char in enumerate(row):
+    if char != " ":
+      return index
+  return len(row)
+
+
+class _TokenCursor:
+  def __init__(self, tokens: Iterable[Token]):
+    self._tokens = iter(tokens)
+    self._pending: deque[Token] = deque()
+
+  def __iter__(self) -> Iterator[Token]:
+    return self
+
+  def __next__(self) -> Token:
+    if self._pending:
+      return self._pending.popleft()
+    return next(self._tokens)
+
+  def push_front(self, token: Token) -> None:
+    self._pending.appendleft(token)
+
+  def has_more(self) -> bool:
+    if self._pending:
+      return True
+    try:
+      self._pending.append(next(self._tokens))
+    except StopIteration:
+      return False
+    return True
 
 
 class CCodeShaper:
-    def __init__(self, source: str, comment_fill='_'):
-        # Normalize the source
-        source = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)  # Remove C style comments
-        source = re.sub(r"//[^\n]*", "", source)  # Remove C++ style comments
-        source = re.sub(r"\\\n", "", source)  # Join line continuations
-        # Tokenize the source
-        self.toks = self._lex_code(source)
-        self.comment_fill = cycle(comment_fill)
+  def __init__(self, source: str, comment_fill: str = "_"):
+    source = _splice_lines(source)
+    source = _strip_comments(source)
+    self.toks = self._lex_code(source)
+    self.comment_fill = cycle(_sanitize_comment_fill(comment_fill))
 
-    def _lex_preproc_cmd(self, line: str) -> list[Token]:
-        line = line.strip()[1:].lstrip()
-        parts = line.split(None, 1)
-        if len(parts) == 1:
-            return [Token('#', line, 0), Token(line, line, 1)]
-        
-        instr, args = parts
-        result = [Token('#', instr, 0), Token(instr, instr, 1)]
+  @staticmethod
+  def _mark_preprocessed(tokens: list[Token], directive: str) -> None:
+    for token in tokens:
+      token.preproc = directive
 
-        if instr == 'include':
-            result += [Token(args, instr, 2)]
+  def _lex_fragment(self, source: str) -> list[Token]:
+    tokens: list[Token] = []
+    lexer = c_lexer.CLexer(
+      lambda *_: None, lambda: None, lambda: None, lambda _: True,
+    )
+    lexer.input(source)
 
-        elif instr == 'define':
-            instr = 'define_const'
-            if ' ' not in args and '(' not in args:
-                # #define CONST
-                result += [Token(args, instr, 2)]
-            else:
-                group = args.split()
-                if len(group) == 2 and '(' in group[0]:
-                    # #define MACRO(...) ...
-                    instr = 'define_macro'
-                    
-                toks = self._lex_code(args)
-                for i, tok in enumerate(toks, 2):
-                    tok.preproc = instr
-                    tok.preproc_pos = i
-                result += toks
+    previous_line: int | None = None
+    previous_end: int | None = None
+    while (token := lexer.token()):
+      if previous_end is None:
+        leading_space = token.column > 1
+      elif token.lineno != previous_line:
+        leading_space = True
+      else:
+        leading_space = token.column > previous_end + 1
 
-        elif instr in ['ifdef', 'ifndef', 'line', 'file']:
-            result += [Token(args, instr, 2)]
+      if (
+        token.value == "#"
+        and not leading_space
+        and tokens
+        and tokens[-1].value == "#"
+      ):
+        # the lexer returns "##" as two '#' tokens; keep them glued
+        # together because C treats the pair as a single paste operator
+        tokens[-1].value = "##"
+      else:
+        tokens.append(Token(token.value, leading_space=leading_space))
+      previous_line = token.lineno
+      previous_end = token.column + len(token.value) - 1
 
-        elif instr in ['if', 'elif', 'pragma']:
-            result += [
-                Token(tok.value, instr, i)
-                for i, tok in enumerate(self._lex_code(args), 3)
-            ]
+    return tokens
 
-        else:
-            raise NotImplementedError(f"Preprocessor instruction not supported: {instr!r}")
-        
-        return result
+  def _lex_preproc_cmd(self, line: str) -> list[Token]:
+    remainder = line.strip()[1:].lstrip()
+    parts = remainder.split(None, 1)
+    if not parts:
+      # the null directive ("#" alone) is valid preprocessing
+      return [Token("#", preproc="null", starts_directive=True)]
 
-    def _lex_code(self, source: str) -> list[Token]:
-        toks: list[Token] = []
+    directive = parts[0]
+    args = parts[1] if len(parts) > 1 else ""
+    tokens = [
+      Token("#", preproc=directive, starts_directive=True),
+      Token(directive, preproc=directive),
+    ]
+    if not args:
+      return tokens
 
-        for line in source.splitlines():
-            line = line.strip()
-            if line.startswith('#'):
-                toks.extend(self._lex_preproc_cmd(line))
-            else:
-                # Ignore all the errors
-                lexer = c_lexer.CLexer(
-                    lambda a, b, c: None,
-                    lambda: None,
-                    lambda: None,
-                    lambda a: True,
-                )
-                lexer.input(line)
-                while (token := lexer.token()):
-                    toks.append(Token(token.value))
+    if directive in {"define", "if", "elif", "pragma"}:
+      # these arguments are ordinary C tokens
+      argument_tokens = self._lex_fragment(args)
+      self._mark_preprocessed(argument_tokens, directive)
+      if argument_tokens:
+        argument_tokens[0].leading_space = True
+      if directive == "define" and argument_tokens:
+        argument_tokens[0].macro_name = True
+        if (
+          len(argument_tokens) > 1
+          and argument_tokens[1].value == "("
+          and not argument_tokens[1].leading_space
+        ):
+          # a function-like macro must keep its name and "(" adjacent
+          argument_tokens[0].value += "("
+          argument_tokens[0].macro_name = False
+          del argument_tokens[1]
+      tokens.extend(argument_tokens)
+    else:
+      # includes, #ifdef, #undef, #error, ... are kept as one raw argument
+      tokens.append(Token(args, preproc=directive, leading_space=True))
+    return tokens
 
-        return toks
-    
-    def fit_pattern(self, pat: Pattern, threshold=100) -> str | None:
-        rows = len(pat.grid)
-        cols = len(pat.grid[0]) * 2  # each pattern column = two character cells
-        grid = [[' ' for _ in range(cols)] for _ in range(rows)]
+  def _lex_code(self, source: str) -> list[Token]:
+    tokens: list[Token] = []
 
-        # Build contiguous horizontal segments for each row
-        segments: list[tuple[int, int, int]] = []  # (row, left, right) inclusive
-        for i, row in enumerate(pat.grid):
-            cols_in_row = [j*2 + k for j, c in enumerate(row) for k in range(2) if c >= threshold]
-            if not cols_in_row:
-                continue
-            start = cols_in_row[0]
-            end = start
-            for c in cols_in_row[1:]:
-                if c == end + 1:
-                    # Skip all the consecutive columns
-                    end = c
-                    continue
-                segments.append((i, start, end))
-                start = end = c
-            segments.append((i, start, end))
+    for line in source.splitlines():
+      if line.strip().startswith("#"):
+        tokens.extend(self._lex_preproc_cmd(line))
+        continue
 
-        it = iter(self.toks)
-        prev_i = -1
-        comment_row = -1
+      line_tokens = self._lex_fragment(line)
+      if line_tokens:
+        # a line break is whitespace too
+        line_tokens[0].leading_space = True
+      tokens.extend(line_tokens)
 
-        for seg_idx, (i, left, right) in enumerate(segments):
-            row = grid[i]
+    return tokens
 
-            # Whether this segment is the first one in the row
-            header_segment = (i != prev_i)
-            if header_segment:
-                prev_i = i
+  @staticmethod
+  def _build_segments(
+    pattern: Pattern, threshold: int
+  ) -> list[tuple[int, int, int]]:
+    segments: list[tuple[int, int, int]] = []
 
-            # Whether this segment is the last one in the row
-            trailer_segment = (seg_idx == len(segments) - 1 or segments[seg_idx + 1][0] != i)
+    for row_index, row in enumerate(pattern.grid):
+      bright_columns: list[int] = []
+      for column, value in enumerate(row):
+        if value >= threshold:
+          bright_columns.extend((column * 2, column * 2 + 1))
+      if not bright_columns:
+        continue
 
-            # If the current row is marked as comment, fill the segment with comment
-            if comment_row == i:
-                self._fill_with_comment(row, left, right - left + 1, trailer_segment)
-                continue
+      start = end = bright_columns[0]
+      for column in bright_columns[1:]:
+        if column == end + 1:
+          end = column
+          continue
+        segments.append((row_index, start, end))
+        start = end = column
+      segments.append((row_index, start, end))
 
-            pos = left
-            prev_tok = Token(" ")  # Dummy, never needs a leading space
+    return segments
 
-            while pos <= right:
-                remaining = right - pos + 1
-                try:
-                    tok = next(it)
-                except StopIteration:
-                    # No more tokens, fill the rest with comments
-                    self._fill_with_comment(row, pos, remaining, trailer_segment)
-                    break
+  def fit_pattern(self, pat: Pattern, threshold: int = 100) -> str | None:
+    if not pat.grid or not pat.grid[0]:
+      return None if self.toks else ""
 
-                # Whether the previous token was a preprocessor token
-                was_preproc = prev_tok.preproc is not None
-                
-                if prev_tok.space_needed_before(tok):
-                    # Insert a space
-                    tok = Token(" " + tok.value, tok.preproc, tok.preproc_pos)
-                prev_tok = tok
+    rows = len(pat.grid)
+    cols = len(pat.grid[0]) * 2
+    grid = [[" "] * cols for _ in range(rows)]
+    segments = self._build_segments(pat, threshold)
+    tokens = _TokenCursor(self.toks)
 
-                tokval = tok.value
-                toklen = len(tokval)
-                is_preproc = tok.preproc is not None
-                is_string = tokval.startswith('"') and tokval.endswith('"')
+    # state that spans all segments of one output line.
+    comment_row = -1
+    previous_row = -1
+    row_has_preproc = False
+    previous_token: Token | None = None
+    last_token_end = -1
+    # a backslash continuation removes a newline without inserting a space
+    # this remembers a separator that the next line still has to provide
+    pending_space = False
 
-                if was_preproc and not is_preproc:
-                    # Ensure normal tokens do not follow preprocessor instructions
-                    comment_row = i
-                    it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment)
-                    break
+    for segment_index, (row_index, left, right) in enumerate(segments):
+      row = grid[row_index]
+      header_segment = (
+        segment_index == 0 or segments[segment_index - 1][0] != row_index
+      )
+      trailer_segment = (
+        segment_index == len(segments) - 1
+        or segments[segment_index + 1][0] != row_index
+      )
 
-                if toklen <= remaining:  # Still has space
-                    if (
-                        # We are encountering preprocessor instructions
-                        is_preproc and tokval == '#'
-                        and (
-                            # whether it is not in the beginning of this segment
-                            remaining != right - left + 1
-                            # or this segment is not the first one in the row
-                            or not header_segment
-                        )
-                    ):
-                        # Fill the rest of the row with comment, head to the next row
-                        comment_row = i
-                        it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment)
-                        break
-                    
-                    if (is_preproc and toklen == remaining and trailer_segment):
-                        it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment, True)
-                        break
-                    
-                    pos = self._place_token(tok, row, pos)
-                    continue
-                
-                # Not enough space
-                if (tok.preproc is not None and tok.preproc.startswith("define") and is_string):
-                    # String token in #define
-                    res = self._split_string_token(tok, remaining - 1)
-                    if res is None:
-                        it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment, True)
-                        break
-                    part1, part2 = res
-                    pos = self._place_token(part1, row, pos)
-                    it = self._abort_segment(part2, it, row, pos, 1, trailer_segment, True)
+      if row_index != previous_row:
+        previous_row = row_index
+        row_has_preproc = False
+        previous_token = None
+        last_token_end = -1
 
-                elif (is_preproc and trailer_segment):
-                    # Preprocessor token at the end of the row
-                    it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment, True)
+      if comment_row == row_index:
+        self._fill_with_comment(row, left, right - left + 1, trailer_segment)
+        continue
 
-                elif (not is_preproc and is_string):  # String token
-                    res = self._split_string_token(tok, remaining)
-                    if res is None:
-                        it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment)
-                        break
-                    part1, part2 = res
-                    pos = self._place_token(part1, row, pos)
-                    it = self._abort_segment(part2, it, row, pos, 1, trailer_segment)
-                
-                else:
-                    # Leave the remaining to the next segment
-                    it = self._abort_segment(tok, it, row, pos, remaining, trailer_segment)
-                break
-
+      pos = left
+      while pos <= right:
+        remaining = right - pos + 1
         try:
-            next(it)
+          token = next(tokens)
         except StopIteration:
-            min_lspaces = min(
-                ([c == " " for c in row] + [False]).index(False)
-            for row in grid
+          self._fill_with_comment(row, pos, remaining, trailer_segment)
+          break
+
+        is_preproc = token.preproc is not None
+
+        if token.starts_directive:
+          # a directive must start at the beginning of a physical line
+          if pos != left or not header_segment:
+            tokens.push_front(token)
+            self._fill_with_comment(row, pos, remaining, trailer_segment)
+            break
+        elif not is_preproc and row_has_preproc:
+          # normal code may not follow a directive on the same line
+          tokens.push_front(token)
+          self._fill_with_comment(row, pos, remaining, trailer_segment)
+          comment_row = row_index
+          break
+
+        need_space = (
+          last_token_end >= 0
+          and last_token_end + 1 == pos
+          and _needs_space(previous_token, token)
         )
-            return '\n'.join(
-                ''.join(row).rstrip()[min_lspaces:]
-                for row in grid
-                if not all(c == " " for c in row)
+        if pending_space:
+          if pos > 0:
+            pending_space = False
+          else:
+            need_space = True
+        space_len = 1 if need_space else 0
+        token_len = space_len + len(token.value)
+        is_string = token.value.startswith('"') and token.value.endswith('"')
+
+        if token_len <= remaining:
+          # defer a preprocessor token that exactly fills a trailer
+          # segment, so following directive tokens can continue on the
+          # next line with a backslash
+          if is_preproc and token_len == remaining and trailer_segment:
+            tokens.push_front(token)
+            self._fill_rest(
+              row, pos, remaining, trailer_segment, add_backslash=True
             )
-        else:
-            return None
+            pending_space = need_space and remaining == 1
+            break
 
-    def _abort_segment(
-        self,
-        tok: Token,
-        it: Iterator[Token],
-        row: list[str],
-        pos: int,
-        remaining: int,
-        trailer_segment: bool,
-        add_backslash=False,
-    ) -> Iterator[Token]:
-        tok.value = tok.value.lstrip()  # The leading whitespace is not needed
-        cpp_comment = trailer_segment and not add_backslash
-        if add_backslash and remaining > 0:
-            self._fill_with_comment(row, pos, remaining - 1, cpp_comment)
-            row[pos + remaining - 1] = '\\'
-        else:
-            self._fill_with_comment(row, pos, remaining, cpp_comment)
-        return chain([tok], it)  # Put the hash token back for the next row
+          if need_space:
+            row[pos] = " "
+            pos += 1
+          pos = self._place_token(token, row, pos)
+          previous_token = token
+          last_token_end = pos - 1
+          pending_space = False
+          if is_preproc:
+            row_has_preproc = True
+          continue
 
-    def _fill_with_comment(
-        self, row: list[str], start: int, length: int, cpp_comment: bool,
-    ):
-        if row[start-1] == '/':
-            row[start] = ' '
-            start += 1
-        if length >= 4:
-            row[start:start+2] = '/*'
-            for i in range(2, length-2):
-                row[start+i] = next(self.comment_fill)
-            row[start+length-2:start+length] = '*/'
-        elif length >= 2 and cpp_comment:
-            row[start:start+2] = '//'
-            for i in range(2, length-2):
-                row[start+i] = next(self.comment_fill)
-        else:
-            row[start:start+length] = ' ' * length
+        # the token does not fit into the rest of this segment
+        if (
+          is_preproc
+          and token.preproc == "define"
+          and is_string
+          and trailer_segment
+        ):
+          # split a macro string literal and continue via a backslash
+          available = remaining - space_len - 1  # reserve one cell for '\'
+          split = self._split_string_token(token, available)
+          if split is not None:
+            part1, part2 = split
+            if need_space:
+              row[pos] = " "
+              pos += 1
+            pos = self._place_token(part1, row, pos)
+            previous_token = part1
+            last_token_end = pos - 1
+            row[pos] = "\\"
+            tokens.push_front(part2)
+            pending_space = False
+            break
 
-    def _place_token(self, tok: Token, row: list[str], pos: int) -> int:
-        # Place the whole token
-        row[pos:pos + len(tok.value)] = tok.value
-        return pos + len(tok.value)
+          tokens.push_front(token)
+          self._fill_rest(
+            row, pos, remaining, trailer_segment, add_backslash=True
+          )
+          pending_space = need_space and remaining == 1
+          break
 
-    def _split_string_token(
-        self, tok: Token, remaining: int
-    ) -> tuple[Token, Token] | None:
-        # Ensure escape sequences work well, eg "\n" won't split into "\""n"
-        backslashes = 0
-        for ch in reversed(tok.value[:remaining - 1]):
-            if ch != '\\':
-                break
-            backslashes += 1
-        end_idx = remaining - (2 if backslashes % 2 != 0 else 1)
-        if end_idx <= 0:
-            return None
-        part1 = tok.value[:end_idx] + '"'
-        part2 = '"' + tok.value[end_idx:]
-        return Token(part1, tok.preproc, tok.preproc_pos), Token(part2, tok.preproc, tok.preproc_pos)
+        if is_preproc:
+          if trailer_segment:
+            tokens.push_front(token)
+            self._fill_rest(
+              row, pos, remaining, trailer_segment, add_backslash=True
+            )
+            pending_space = need_space and remaining == 1
+          else:
+            tokens.push_front(token)
+            self._fill_with_comment(row, pos, remaining, use_line_comment=False)
+            pending_space = False
+          break
+
+        if is_string:
+          available = remaining - space_len
+          split = self._split_string_token(token, available)
+          if split is not None:
+            part1, part2 = split
+            if need_space:
+              row[pos] = " "
+              pos += 1
+            pos = self._place_token(part1, row, pos)
+            previous_token = part1
+            last_token_end = pos - 1
+            leftover = right - pos + 1
+            if leftover > 0:
+              self._fill_with_comment(row, pos, leftover, trailer_segment)
+            tokens.push_front(part2)
+            pending_space = False
+            break
+
+        tokens.push_front(token)
+        self._fill_with_comment(row, pos, remaining, trailer_segment)
+        pending_space = False
+        break
+
+    if tokens.has_more():
+      return None
+
+    min_lspaces = min(_leading_spaces(row) for row in grid)
+    return "\n".join(
+      "".join(row).rstrip()[min_lspaces:]
+      for row in grid
+      if not all(char == " " for char in row)
+    )
+
+  def _fill_rest(
+    self,
+    row: list[str],
+    pos: int,
+    length: int,
+    trailer: bool,
+    add_backslash: bool,
+  ) -> None:
+    if length <= 0:
+      return
+
+    if add_backslash:
+      self._fill_with_comment(row, pos, length - 1, use_line_comment=False)
+      row[pos + length - 1] = "\\"
+    else:
+      self._fill_with_comment(row, pos, length, use_line_comment=trailer)
+
+  def _fill_with_comment(
+    self,
+    row: list[str],
+    start: int,
+    length: int,
+    use_line_comment: bool,
+  ) -> None:
+    if length <= 0:
+      return
+
+    # avoid turning a following "/*" into the start of a "//" comment
+    if start > 0 and row[start - 1] == "/":
+      row[start] = " "
+      start += 1
+      length -= 1
+      if length <= 0:
+        return
+
+    if length >= 4:
+      row[start:start + 2] = "/*"
+      for offset in range(2, length - 2):
+        row[start + offset] = next(self.comment_fill)
+      row[start + length - 2:start + length] = "*/"
+    elif length >= 2 and use_line_comment:
+      row[start:start + 2] = "//"
+      if length > 2:
+        row[start + 2] = " "
+    else:
+      row[start:start + length] = " " * length
+
+  def _place_token(self, token: Token, row: list[str], pos: int) -> int:
+    row[pos:pos + len(token.value)] = token.value
+    return pos + len(token.value)
+
+  def _split_string_token(
+    self,
+    token: Token,
+    remaining: int,
+  ) -> tuple[Token, Token] | None:
+    if remaining < 2:
+      return None
+
+    backslashes = 0
+    for char in reversed(token.value[:remaining - 1]):
+      if char != "\\":
+        break
+      backslashes += 1
+    end_index = remaining - (2 if backslashes % 2 != 0 else 1)
+    if end_index <= 0:
+      return None
+
+    part1 = Token(
+      token.value[:end_index] + '"',
+      preproc=token.preproc,
+      leading_space=token.leading_space,
+    )
+    part2 = Token(
+      '"' + token.value[end_index:],
+      preproc=token.preproc,
+    )
+    return part1, part2
 
 
 class Pattern:
-    def __init__(self, grid: list[list[int]]):
-        self._grid = grid
-        self.grid: list[list[int]] = grid[:][:]
+  def __init__(self, grid: list[list[int]]):
+    self._grid = [row[:] for row in grid]
+    self.grid = [row[:] for row in grid]
 
-    def scale(self, factor: float):
-        rows = round(len(self._grid) * factor)
-        cols = round(len(self._grid[0]) * factor)
-        self.grid = []
-        for i in range(rows):
-            self.grid.append([])
-            for j in range(cols):
-                y = int(i / factor)
-                x = int(j / factor)
-                self.grid[-1].append(self._grid[y][x])
+  def scale(self, factor: float) -> None:
+    if factor <= 0:
+      raise ValueError("scale factor must be greater than 0")
 
-    def smooth(self, radius=1):
-        # Pretty inefficient, but at least works for now
-        grid = self.grid[:][:]
-        rows = len(grid)
-        cols = len(grid[0])
-        smoothed = [[0 for j in range(cols)] for i in range(rows)]
-        for _ in range(radius):
-            grid.append([0 for i in range(cols)])
-            grid.insert(0, [0 for i in range(cols)])
-        for i in range(rows + 2*radius):
-            for _ in range(radius):
-                grid[i].append(0)
-                grid[i].insert(0, 0)
-        
-        for i in range(rows):
-            for j in range(cols):
-                total = 0
-                for r1 in range(-radius, radius+1):
-                    for r2 in range(-radius, radius+1):
-                        total += grid[i+r1][j+r2]
-                smoothed[i][j] = total // (2*radius + 1)**2
-        self.grid = smoothed
+    rows = max(1, round(len(self._grid) * factor))
+    cols = max(1, round(len(self._grid[0]) * factor))
+    max_y = len(self._grid) - 1
+    max_x = len(self._grid[0]) - 1
 
-    def to_str(self, threshold=100) -> str:
-        string = ""
-        for row in self.grid:
-            for col in row:
-                if col >= threshold:
-                    string += "##"
-                else:
-                    string += "  "
-            string += "\n"
-        return string
+    self.grid = []
+    for i in range(rows):
+      y = min(max_y, int(i / factor))
+      row: list[int] = []
+      for j in range(cols):
+        x = min(max_x, int(j / factor))
+        row.append(self._grid[y][x])
+      self.grid.append(row)
+
+  def smooth(self, radius: int = 1) -> None:
+    if radius <= 0:
+      return
+
+    rows = len(self.grid)
+    cols = len(self.grid[0]) if rows else 0
+    padded = [[0] * (cols + 2 * radius) for _ in range(rows + 2 * radius)]
+    for i, row in enumerate(self.grid):
+      padded[i + radius][radius:radius + cols] = row
+
+    area = (2 * radius + 1) ** 2
+    smoothed = [[0] * cols for _ in range(rows)]
+    for i in range(rows):
+      for j in range(cols):
+        total = 0
+        for r in range(-radius, radius + 1):
+          total += sum(padded[i + radius + r][j:j + 2 * radius + 1])
+        smoothed[i][j] = total // area
+    self.grid = smoothed
+
+  def to_str(self, threshold: int = 100) -> str:
+    string = ""
+    for row in self.grid:
+      for col in row:
+        if col >= threshold:
+          string += "##"
+        else:
+          string += "  "
+      string += "\n"
+    return string
+
+
+def _count_bright_pixels(pattern: Pattern, threshold: int) -> int:
+  return sum(
+    1
+    for row in pattern.grid
+    for value in row
+    if value >= threshold
+  )
+
+
+def _auto_fit(cshaper: CCodeShaper, pattern: Pattern, threshold: int) -> str:
+  result = cshaper.fit_pattern(pattern, threshold)
+  factor = 1.0
+
+  if result is not None:
+    # shrink while the code still fits, looking for a tighter fit
+    shrink_index = 1.0
+    while len(pattern.grid) > 1 or len(pattern.grid[0]) > 1:
+      shrink_index += 0.01
+      trial_factor = 1.0 / shrink_index
+      pattern.scale(trial_factor)
+      new_result = cshaper.fit_pattern(pattern, threshold)
+      if new_result is None:
+        break
+      factor = trial_factor
+      result = new_result
+    print(f"scale: {factor:.2f}")
+    return result
+
+  bright_pixels = _count_bright_pixels(pattern, threshold)
+  if bright_pixels == 0:
+    print("image has no bright pixels above the threshold.")
+    raise SystemExit(1)
+
+  # estimate when the bright area could possibly hold the code, and stop
+  # instead when the image shape can never fit
+  code_length = (
+    sum(len(token.value) for token in cshaper.toks) + len(cshaper.toks)
+  )
+  estimated_factor = (code_length / (2 * bright_pixels)) ** 0.5
+  max_factor = max(10.0, 4.0 * estimated_factor + 4.0)
+  max_attempts = 10000
+  step = max(0.01, (max_factor - factor) / max_attempts)
+
+  for _ in range(max_attempts):
+    if factor >= max_factor:
+      break
+    factor = min(max_factor, factor + step)
+    pattern.scale(factor)
+    pattern.smooth(int(factor / 2))
+    result = cshaper.fit_pattern(pattern, threshold)
+    if result is not None:
+      print(f"scale: {factor:.2f}")
+      return result
+
+  print("could not fit the code into the image")
+  raise SystemExit(1)
+
+
+def _parse_args() -> argparse.Namespace:
+  argparser = argparse.ArgumentParser()
+  argparser.add_argument("source", help="C source file")
+  argparser.add_argument(
+    "-i", dest="image", required=True, help="input image"
+  )
+  argparser.add_argument(
+    "-o",
+    dest="output",
+    default="out.c",
+    help="where to save the result (default out.c)",
+  )
+  argparser.add_argument(
+    "-t",
+    dest="threshold",
+    type=int,
+    default=100,
+    help="brightness threshold (0-255, lower = darker, default 100)",
+  )
+  argparser.add_argument(
+    "-s", dest="scale", type=float, help="manually scale the image"
+  )
+  argparser.add_argument(
+    "-c",
+    dest="comment_fill",
+    default="_",
+    help=f'Character(s) to fill comment areas with (defaults to "_")',
+  )
+  argparser.add_argument(
+    "-f",
+    dest="comment_file",
+    help="Use text from a file as comment filler",
+  )
+  return argparser.parse_args()
+
+
+def main() -> None:
+  args = _parse_args()
+
+  image = Image.open(args.image).convert("L")
+  image_cols, image_rows = image.size
+  grid = [
+    [int(image.getpixel((x, y))) for x in range(image_cols)]  # type: ignore
+    for y in range(image_rows)
+  ]
+  pattern = Pattern(grid)
+
+  with open(args.source, encoding="utf-8") as source_file:
+    source = source_file.read()
+  if args.comment_file is not None:
+    with open(args.comment_file, encoding="utf-8") as filler_file:
+      comment_fill = filler_file.read()
+  else:
+    comment_fill = args.comment_fill
+
+  cshaper = CCodeShaper(source, comment_fill)
+  print(f"amount of tokens: {len(cshaper.toks)}")
+
+  if args.scale is not None:
+    if args.scale <= 0:
+      raise SystemExit("scale must be greater than 0")
+    pattern.scale(args.scale)
+    result = cshaper.fit_pattern(pattern, args.threshold)
+    if result is None:
+      print("scale too small")
+      raise SystemExit(1)
+    print(f"scale: {args.scale:.2f}")
+  else:
+    result = _auto_fit(cshaper, pattern, args.threshold)
+
+  with open(args.output, "w", encoding="utf-8") as output_file:
+    output_file.write(result)
 
 
 if __name__ == "__main__":
-    import argparse
-    argparser = argparse.ArgumentParser()
-    argparser.add_argument('source', help='C source file')
-    argparser.add_argument(
-        '-i', dest='image', required=True, help='Your input image (required)'
-    )
-    argparser.add_argument(
-        '-o', dest='output', default='out.c',
-        help='Where to save the result (default out.c)'
-    )
-    argparser.add_argument(
-        '-t', dest='threshold', type=int, default=100,
-        help='Brightness threshold (0-255, lower = darker, default 100)'
-    )
-    argparser.add_argument(
-        '-s', dest='scale', type=float,
-        help='Manually scale the image'
-    )
-    argparser.add_argument(
-        '-c', dest='comment_fill', default='_',
-        help='Character(s) to fill comment areas with (defaults to be "_")'
-    )
-    argparser.add_argument(
-        '-f', dest='comment_file',
-        help='Use text from a file as comment filler'
-    )
-    args = argparser.parse_args()
-
-    cfile = args.source
-    imgfile = args.image
-    output = args.output
-    threshold = args.threshold
-    scale = args.scale
-    comment_fill = args.comment_fill
-    comment_file = args.comment_file
-
-    img = Image.open(imgfile).convert('L')
-    cols, rows = img.size
-    grid: list[list[int]] = []
-    for y in range(rows):
-        grid.append([])
-        for x in range(cols):
-            pixel = img.getpixel((x, y))
-            grid[-1].append(int(pixel))  # type: ignore
-    pattern = Pattern(grid)
-    
-    with open(cfile, encoding='utf-8') as f:
-        source = f.read()
-    if comment_file is not None:
-        with open(comment_file, encoding='utf-8') as f:
-            comment_fill = f.read()
-    
-    # Make sure there are no newlines & nested comments in the comment fill
-    comment_fill = re.sub(r'\n', '', comment_fill)
-    comment_fill = re.sub(r"/\*.*?\*/", " ", comment_fill, flags=re.DOTALL)
-    comment_fill = re.sub(r"//.+", "", comment_fill)
-    comment_fill = re.sub(r"\s+", "", comment_fill, flags=re.DOTALL)
-
-    cshaper = CCodeShaper(source, comment_fill)
-    print(f"Amount of tokens: {len(cshaper.toks)}")
-
-    if scale is not None:
-        pattern.scale(scale)
-        result = cshaper.fit_pattern(pattern, threshold)
-        if result is None:
-            print("Scale too small")
-            exit(1)
-        print(result)
-        exit(0)
-
-    # A bit of crappy code that auto-resizes the image to fit the code in an optimal way
-    factor = 1.0
-    result = cshaper.fit_pattern(pattern, threshold)
-    if result is not None:
-        i = 1
-        while True:
-            i += 0.01
-            factor = 1 / i
-            pattern.scale(factor)
-            new = cshaper.fit_pattern(pattern, threshold)
-            if new is None:
-                print(f"Scale: {factor:.2f}")
-                break
-            print(f"Scale: {factor:.2f}, too big")
-            result = new
-    else:
-        while True:
-            factor += 0.01
-            pattern.scale(factor)
-            pattern.smooth(int(factor / 2))
-            result = cshaper.fit_pattern(pattern, threshold)
-
-            if result is None:
-                print(f"Scale: {factor:.2f}, too small")
-            else:
-                print(f"Scale: {factor:.2f}")
-                break
-    
-    with open(output, 'w', encoding='utf-8') as f:
-        f.write(result)
+  main()
